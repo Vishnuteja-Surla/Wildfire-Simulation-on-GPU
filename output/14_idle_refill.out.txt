@@ -1,0 +1,17 @@
+# state (0 unburnt, 1 burning, 2 burnt, 3 wet)
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+# fuel
+1 1 1 1 1
+1 1 1 1 1
+1 1 1 1 1
+1 1 1 1 1
+1 1 1 1 1
+# crews (row col water)
+2 2 5
+4 4 3
+2 2 5
+2 2 5
