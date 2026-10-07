@@ -1,0 +1,34 @@
+9 1 10 0 1 1 1 255 10 3 4    # N T H dr dc W S D I R X
+# fuel (no fires, so nothing burns; only crews act)
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+1 1 1 1 1 1 1 1 1
+# elevation
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0 0 0 0 0 0 0 0 0
+0    # fires
+5    # stations
+5 5
+1 4
+1 7
+8 0
+1 1
+5    # crews (R=3: "closest" is by steps = ceil(chebyshev/3), ties by row then col)
+4 4 0    # (5,5),(1,4),(1,7),(1,1) all 1 step: row 1 beats row 5, col 1 wins -> (1,1), refill 4 (adjacent (5,5) loses)
+4 8 0    # (5,5) and (1,7) tie at 1 step: row 1 wins -> (1,7), refill 4
+4 0 0    # (1,1) is the only station 1 step away -> (1,1), refill 4
+5 5 0    # already on a station (0 steps) -> stays, refill 4
+7 7 2    # has water, no fire anywhere -> no target, stays with 2
