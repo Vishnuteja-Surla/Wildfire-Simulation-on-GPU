@@ -27,6 +27,20 @@
 #define WORKLIST_MAX_FRACTION 0.05 // placeholder until it is tuned
 #endif
 
+// How crews choose their burning target. 0 = automatic (one thread per crew
+// scanning the burning list while fewer than CREW_SPLIT_MIN_BURNING cells
+// burn, the split search otherwise). 1 = thread per crew only, 2 = split
+// search only; 1-2 are for testing.
+#ifndef WF_CREW_MODE
+#define WF_CREW_MODE 0
+#endif
+#ifndef CREW_SPLIT_MIN_BURNING
+#define CREW_SPLIT_MIN_BURNING 2048 // placeholder until it is tuned
+#endif
+// burning-list entries scanned by each thread of the split search
+#define SPLIT_ITEMS 4
+#define NO_TARGET (~0ull)
+
 // ============================================================================
 // DEVICE HELPERS
 // ============================================================================
@@ -119,38 +133,35 @@ __global__ void mark_stations(int N, int K, const int *stations, uint8_t *state,
     state[stations[2 * i] * N + stations[2 * i + 1]] = to;
 }
 
-// One step of every crew (Algorithm 2), one thread per crew. Reads only the
-// grid at the start of the step; put-out cells are recorded in wet and turned
-// WET by the fire kernel.
-__global__ void crew_step(Params p, int C, int *crews, const uint8_t *state, uint8_t *wet,
-                          const uint32_t *list, const int *count, int K, const int *stations)
+// Crew targets are compared as (steps << 32) | (row << 16) | col: the
+// smallest key is the closest target, with ties broken by the lowest row and
+// then the lowest column.
+__device__ __forceinline__ unsigned long long target_key(int r, int c, uint32_t cell, int R)
 {
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k >= C) return;
-    int r = crews[3 * k], c = crews[3 * k + 1], w = crews[3 * k + 2];
+    return ((unsigned long long)steps_to(r, c, cell >> 16, cell & 0xffff, R) << 32) | cell;
+}
 
-    // the smallest (steps, row, col) key is the closest target with the tie-break applied
-    unsigned long long best = ~0ull;
-    if (w > 0) {
-        int n = *count;
-        for (int j = 0; j < n; j++) {
-            uint32_t e = list[j];
-            int s = steps_to(r, c, e >> 16, e & 0xffff, p.R);
-            unsigned long long key = ((unsigned long long)s << 32) | e;
-            if (key < best) best = key;
-        }
-    } else {
-        for (int j = 0; j < K; j++) {
-            int sr = stations[2 * j], sc = stations[2 * j + 1];
-            unsigned long long key = ((unsigned long long)steps_to(r, c, sr, sc, p.R) << 32) | pack_cell(sr, sc);
-            if (key < best) best = key;
-        }
+__device__ unsigned long long closest_station(int r, int c, int K, const int *stations, int R)
+{
+    unsigned long long best = NO_TARGET;
+    for (int j = 0; j < K; j++) {
+        unsigned long long key = target_key(r, c, pack_cell(stations[2 * j], stations[2 * j + 1]), R);
+        if (key < best) best = key;
     }
-    if (best != ~0ull) {
-        r = walk(r, (int)((best >> 16) & 0xffff), p.R);
-        c = walk(c, (int)(best & 0xffff), p.R);
-    }
+    return best;
+}
 
+// The rest of a crew's step once its target is known (Algorithm 2, lines
+// 6-12): walk towards the target, then put out a fire or refill. Put-out
+// cells are recorded in wet and turned WET by the fire kernels.
+__device__ void crew_act(const Params &p, int *crew, unsigned long long target,
+                         const uint8_t *state, uint8_t *wet)
+{
+    int r = crew[0], c = crew[1], w = crew[2];
+    if (target != NO_TARGET) {
+        r = walk(r, (int)((target >> 16) & 0xffff), p.R);
+        c = walk(c, (int)(target & 0xffff), p.R);
+    }
     int i = r * p.N + c;
     uint8_t s = state[i];
     if (s == BURNING && w > 0) {
@@ -158,9 +169,77 @@ __global__ void crew_step(Params p, int C, int *crews, const uint8_t *state, uin
         w--;
     }
     if (s == STATION) w = p.X;
-    crews[3 * k] = r;
-    crews[3 * k + 1] = c;
-    crews[3 * k + 2] = w;
+    crew[0] = r;
+    crew[1] = c;
+    crew[2] = w;
+}
+
+// One step of every crew (Algorithm 2), one thread per crew scanning the
+// whole burning list. Reads only the grid at the start of the step.
+__global__ void crew_step(Params p, int C, int *crews, const uint8_t *state, uint8_t *wet,
+                          const uint32_t *list, const int *count, int K, const int *stations)
+{
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= C) return;
+    int r = crews[3 * k], c = crews[3 * k + 1], w = crews[3 * k + 2];
+    unsigned long long best = NO_TARGET;
+    if (w > 0) {
+        int n = *count;
+        for (int j = 0; j < n; j++) {
+            unsigned long long key = target_key(r, c, list[j], p.R);
+            if (key < best) best = key;
+        }
+    } else {
+        best = closest_station(r, c, K, stations, p.R);
+    }
+    crew_act(p, crews + 3 * k, best, state, wet);
+}
+
+// Split search for the closest burning cell: block (x, y) scans chunk x of
+// the burning list for crew y and folds its minimum key into best[y]. Crews
+// without water target a station instead and are left to crew_finish.
+__global__ void crew_search_split(int R, int nL, const uint32_t *list, const int *crews,
+                                  unsigned long long *best)
+{
+    const int k = blockIdx.y;
+    if (crews[3 * k + 2] == 0) return;  // uniform across the block
+    const int r = crews[3 * k], c = crews[3 * k + 1];
+
+    unsigned long long mine = NO_TARGET;
+    const int chunk = blockIdx.x * blockDim.x * SPLIT_ITEMS;
+#pragma unroll
+    for (int j = 0; j < SPLIT_ITEMS; j++) {
+        int i = chunk + j * blockDim.x + threadIdx.x;  // coalesced
+        if (i < nL) {
+            unsigned long long key = target_key(r, c, list[i], R);
+            if (key < mine) mine = key;
+        }
+    }
+    // warp minimum, then the block minimum through shared memory
+    for (int off = 16; off > 0; off >>= 1)
+        mine = min(mine, __shfl_down_sync(0xffffffffu, mine, off));
+    __shared__ unsigned long long warp_min[BLOCK_SIZE / 32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) warp_min[warp] = mine;
+    __syncthreads();
+    if (warp == 0) {
+        mine = lane < BLOCK_SIZE / 32 ? warp_min[lane] : NO_TARGET;
+        for (int off = 16; off > 0; off >>= 1)
+            mine = min(mine, __shfl_down_sync(0xffffffffu, mine, off));
+        if (lane == 0 && mine != NO_TARGET) atomicMin(best + k, mine);
+    }
+}
+
+// Completes the crews' step after crew_search_split.
+__global__ void crew_finish(Params p, int C, int *crews, const unsigned long long *best,
+                            const uint8_t *state, uint8_t *wet, int K, const int *stations)
+{
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= C) return;
+    unsigned long long target = crews[3 * k + 2] > 0
+        ? best[k]
+        : closest_station(crews[3 * k], crews[3 * k + 1], K, stations, p.R);
+    crew_act(p, crews + 3 * k, target, state, wet);
 }
 
 // One fire step over the whole grid: reads cur (the grid at the start of the
@@ -316,9 +395,11 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         cudaMemcpy(d_stations, stations, (size_t)K * 2 * sizeof(int), cudaMemcpyHostToDevice);
         mark_stations<<<blocks_for(K), BLOCK_SIZE>>>(N, K, d_stations, d_state[0], STATION);
     }
+    unsigned long long *d_best = nullptr;  // per-crew target key of the split search
     if (C > 0) {
         cudaMalloc(&d_crews, (size_t)C * 3 * sizeof(int));
         cudaMemcpy(d_crews, crews, (size_t)C * 3 * sizeof(int), cudaMemcpyHostToDevice);
+        cudaMalloc(&d_best, (size_t)C * sizeof(unsigned long long));
     }
 
     // ignition-candidate claims of the worklist mode; a claim is valid only
@@ -344,9 +425,23 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         }
         const int ln = lc ^ 1;
         // crews first: they read the grid before the fire kernels change it
-        if (C > 0)
-            crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[sc], d_wet,
-                                                     d_list[lc], d_count + lc, K, d_stations);
+        if (C > 0) {
+            bool split;
+            if (WF_CREW_MODE == 1) split = false;
+            else if (WF_CREW_MODE == 2) split = true;
+            else split = nL >= CREW_SPLIT_MIN_BURNING;
+
+            if (split) {
+                cudaMemsetAsync(d_best, 0xff, (size_t)C * sizeof(unsigned long long));  // NO_TARGET
+                const dim3 search_grid((nL + BLOCK_SIZE * SPLIT_ITEMS - 1) / (BLOCK_SIZE * SPLIT_ITEMS), C);
+                crew_search_split<<<search_grid, BLOCK_SIZE>>>(p.R, nL, d_list[lc], d_crews, d_best);
+                crew_finish<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_best, d_state[sc], d_wet,
+                                                           K, d_stations);
+            } else {
+                crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[sc], d_wet,
+                                                         d_list[lc], d_count + lc, K, d_stations);
+            }
+        }
         cudaMemsetAsync(d_count + ln, 0, sizeof(int));
 
         bool use_worklist;
@@ -386,6 +481,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
     cudaFree(d_list[1]);
     cudaFree(d_count);
     cudaFree(d_stamp);
+    cudaFree(d_best);
     cudaFree(d_stations);
     cudaFree(d_crews);
 }
