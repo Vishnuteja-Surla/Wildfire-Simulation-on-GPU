@@ -1,2 +1,4 @@
 *.pdf
 *.out
+context/
+CLAUDE.md
