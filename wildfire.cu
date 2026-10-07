@@ -24,7 +24,11 @@
 #define WF_FIRE_MODE 0
 #endif
 #ifndef WORKLIST_MAX_FRACTION
-#define WORKLIST_MAX_FRACTION 0.05 // placeholder until it is tuned
+// Measured (tools/bench, N = 2048 and 4096): a worklist step costs as much
+// as a full-grid step at ~3% of cells burning when the burning cells are
+// scattered and ~5-6% when they form one solid fire, the same fraction for
+// both N. 4% keeps the loss on either side within ~1.3x.
+#define WORKLIST_MAX_FRACTION 0.04
 #endif
 
 // How crews choose their burning target. 0 = automatic (one thread per crew
@@ -35,7 +39,9 @@
 #define WF_CREW_MODE 0
 #endif
 #ifndef CREW_SPLIT_MIN_BURNING
-#define CREW_SPLIT_MIN_BURNING 2048 // placeholder until it is tuned
+// Measured (tools/bench, N = 4096): the split search overtakes one thread
+// per crew at 1000-2000 burning cells for every C from 1 to 1024.
+#define CREW_SPLIT_MIN_BURNING 2048
 #endif
 // burning-list entries scanned by each thread of the split search
 #define SPLIT_ITEMS 4
@@ -84,30 +90,67 @@ __device__ __forceinline__ void warp_append(uint32_t *list, int *count, bool pre
     if (pred) list[base + __popc(mask & ((1u << lane) - 1))] = val;
 }
 
+// The heat one burning source gives (Algorithm 1, lines 6-17) depends only on
+// its wind class (by its offset from the target) and its slope class (by
+// the elevation difference), so the nine possible values of floor(a / b)
+// are computed once on the host and looked up, with no division per source.
+#define WIND_DOWN 0  // the target is straight downwind of the source: a *= W
+#define WIND_NONE 1
+#define WIND_UP 2    // straight upwind: b *= W
+struct HeatTable {
+    int heat[3][3];          // [wind class][slope class] -> floor(a / b)
+    signed char wind[5][5];  // [dy + 2][dx + 2] of the source relative to the target -> wind class
+    int D;
+};
+// in constant memory: a kernel parameter indexed with run-time indices would
+// be copied to every thread's local memory (72-byte stack frame, 4-12x slower)
+__constant__ HeatTable c_heat;
+
+static HeatTable make_heat_table(const Params &p)
+{
+    HeatTable t;
+    for (int w = 0; w < 3; w++)
+        for (int sl = 0; sl < 3; sl++) {
+            // slope class 0: the target is higher by more than D (a *= S), 2: lower (b *= S)
+            int a = p.H * (w == WIND_DOWN ? p.W : 1) * (sl == 0 ? p.S : 1);
+            int b = (w == WIND_UP ? p.W : 1) * (sl == 2 ? p.S : 1);
+            t.heat[w][sl] = a / b;
+        }
+    for (int dy = -2; dy <= 2; dy++)
+        for (int dx = -2; dx <= 2; dx++) {
+            int orr = -dy, oc = -dx;  // offset from the source to the target
+            int w = WIND_NONE;
+            if ((orr == p.dr && oc == p.dc) || (orr == 2 * p.dr && oc == 2 * p.dc))
+                w = WIND_DOWN;
+            else if ((orr == -p.dr && oc == -p.dc) || (orr == -2 * p.dr && oc == -2 * p.dc))
+                w = WIND_UP;
+            t.wind[dy + 2][dx + 2] = (signed char)w;
+        }
+    t.D = p.D;
+    return t;
+}
+
+// heat from one burning source at offset (dy, dx) from the target;
+// delta = elevation(target) - elevation(source). The offset (and so the
+// wind class) is the same across a warp in the callers' loops, and the
+// slope class is chosen by comparisons, so the constant reads stay uniform.
+__device__ __forceinline__ int source_heat(int dy, int dx, int delta)
+{
+    const int *h = c_heat.heat[c_heat.wind[dy + 2][dx + 2]];
+    return delta > c_heat.D ? h[0] : (delta < -c_heat.D ? h[2] : h[1]);
+}
+
 // Total heat received by cell (r, c) from the burning cells of state
-// (Algorithm 1). The integer division is done per source, before summing.
+// (Algorithm 1).
 __device__ int cell_heat(const Params &p, const uint8_t *state, const uint8_t *elev, int r, int c)
 {
     const int N = p.N;
     const int et = elev[r * N + c];
     int heat = 0;
-    for (int rs = max(r - 2, 0); rs <= min(r + 2, N - 1); rs++) {
-        for (int cs = max(c - 2, 0); cs <= min(c + 2, N - 1); cs++) {
-            if (state[rs * N + cs] != BURNING) continue;  // also skips (r, c) itself
-            int a = p.H, b = 1;
-            int orr = r - rs, oc = c - cs;
-            if ((orr == p.dr && oc == p.dc) || (orr == 2 * p.dr && oc == 2 * p.dc))
-                a *= p.W;
-            else if ((orr == -p.dr && oc == -p.dc) || (orr == -2 * p.dr && oc == -2 * p.dc))
-                b *= p.W;
-            int delta = et - (int)elev[rs * N + cs];
-            if (delta > p.D)
-                a *= p.S;
-            else if (delta < -p.D)
-                b *= p.S;
-            heat += a / b;
-        }
-    }
+    for (int rs = max(r - 2, 0); rs <= min(r + 2, N - 1); rs++)
+        for (int cs = max(c - 2, 0); cs <= min(c + 2, N - 1); cs++)
+            if (state[rs * N + cs] == BURNING)  // also skips (r, c) itself
+                heat += source_heat(rs - r, cs - c, et - (int)elev[rs * N + cs]);
     return heat;
 }
 
@@ -244,71 +287,107 @@ __global__ void crew_finish(Params p, int C, int *crews, const unsigned long lon
 
 // One fire step over the whole grid: reads cur (the grid at the start of the
 // step), writes nxt, updates the fuel of burning cells in place, and appends
-// every cell burning at the end of the step to next_list.
+// every cell burning at the end of the step to next_list. Each 32x8 block
+// first loads its tile of cur plus a 2-cell halo into shared memory. A block
+// with no burning cell in the tile or halo only copies its states (no cell
+// there can change); one that also has unburnt cells of its own loads the
+// elevation tile too, so their heat is computed from shared memory.
 __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8_t *fuel,
-                               const uint8_t *elev, uint8_t *wet, uint32_t *next_list, int *next_count)
+                                const uint8_t *elev, uint8_t *wet, uint32_t *next_list, int *next_count)
 {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    __shared__ uint8_t tile[TILE_Y + 4][TILE_X + 4];
+    __shared__ uint8_t etile[TILE_Y + 4][TILE_X + 4];
+    const int N = p.N;
+    const int r0 = blockIdx.y * TILE_Y, c0 = blockIdx.x * TILE_X;
+    const int tid = threadIdx.y * TILE_X + threadIdx.x;
+    bool any_burning = false, any_unburnt = false;
+    for (int k = tid; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
+        int ty = k / (TILE_X + 4), tx = k % (TILE_X + 4);
+        int gr = r0 + ty - 2, gc = c0 + tx - 2;
+        uint8_t s = (gr >= 0 && gr < N && gc >= 0 && gc < N) ? cur[gr * N + gc] : UNBURNT;  // off-grid never burns
+        tile[ty][tx] = s;
+        any_burning |= (s == BURNING);
+        any_unburnt |= (s == UNBURNT && ty >= 2 && ty < TILE_Y + 2 && tx >= 2 && tx < TILE_X + 2 &&
+                        gr < N && gc < N);  // an unburnt cell of this block's own (not halo)
+    }
+    any_burning = __syncthreads_or(any_burning);
+    any_unburnt = __syncthreads_or(any_unburnt);
+    if (any_burning && any_unburnt) {  // uniform across the block
+        for (int k = tid; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
+            int ty = k / (TILE_X + 4), tx = k % (TILE_X + 4);
+            int gr = r0 + ty - 2, gc = c0 + tx - 2;
+            etile[ty][tx] = (gr >= 0 && gr < N && gc >= 0 && gc < N) ? elev[gr * N + gc] : 0;
+        }
+        __syncthreads();
+    }
+
+    const int r = r0 + threadIdx.y, c = c0 + threadIdx.x;
     bool burns_next = false;
-    if (r < p.N && c < p.N) {
-        int i = r * p.N + c;
-        uint8_t s = cur[i], ns = s;
-        if (s == BURNING) {
-            uint8_t f = fuel[i] - 1;
-            fuel[i] = f;
-            if (wet[i]) {  // put out by a crew: wet wins over burnt
-                ns = WET;
-                wet[i] = 0;
-            } else if (f == 0) {
-                ns = BURNT;
-            } else {
-                burns_next = true;
+    if (r < N && c < N) {
+        int i = r * N + c;
+        uint8_t s = tile[threadIdx.y + 2][threadIdx.x + 2], ns = s;
+        if (any_burning) {
+            if (s == BURNING) {
+                uint8_t f = fuel[i] - 1;
+                fuel[i] = f;
+                if (wet[i]) {  // put out by a crew: wet wins over burnt
+                    ns = WET;
+                    wet[i] = 0;
+                } else if (f == 0) {
+                    ns = BURNT;
+                } else {
+                    burns_next = true;
+                }
+            } else if (s == UNBURNT && fuel[i] > 0) {
+                // Algorithm 1 over the shared tile
+                const int et = etile[threadIdx.y + 2][threadIdx.x + 2];
+                int heat = 0;
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++)
+                        if (tile[threadIdx.y + 2 + dy][threadIdx.x + 2 + dx] == BURNING)
+                            heat += source_heat(dy, dx, et - (int)etile[threadIdx.y + 2 + dy][threadIdx.x + 2 + dx]);
+                if (heat >= p.I) {
+                    ns = BURNING;
+                    burns_next = true;
+                }
             }
-        } else if (s == UNBURNT && fuel[i] > 0 && cell_heat(p, cur, elev, r, c) >= p.I) {
-            ns = BURNING;
-            burns_next = true;
         }
         nxt[i] = ns;
     }
-    // no early return above: every lane must reach the warp-wide append
     warp_append(next_list, next_count, burns_next, pack_cell(r, c));
 }
 
 // Worklist fire step, part 1 of 2 (reads the grid only). One thread per
-// burning cell visits its 5x5 square. Each candidate cell is claimed by the
-// first thread to reach it in this step (stamp == tag), and that thread
-// computes the candidate's full heat and appends it to next_list if it
-// ignites. Ignited cells only become BURNING in part 2, so every heat
-// computation in this kernel sees the grid at the start of the step.
+// (burning cell, neighbour) pair: 24 threads per burning cell keep enough
+// claims and heat computations in flight to hide their latency, which one
+// thread looping over all 24 neighbours cannot (up to 10x slower on
+// scattered fires). Each candidate cell is claimed by the first thread to
+// reach it in this step (stamp == tag); that thread computes the candidate's
+// full heat and appends it to next_list if it ignites. Ignited cells only
+// become BURNING in part 2, so every heat computation sees the grid at the
+// start of the step.
 __global__ void worklist_ignite(Params p, int nL, const uint32_t *list, const uint8_t *state,
-                                const uint8_t *fuel, const uint8_t *elev, unsigned *stamp, unsigned tag,
-                                uint32_t *next_list, int *next_count)
+                                      const uint8_t *fuel, const uint8_t *elev, unsigned *stamp, unsigned tag,
+                                      uint32_t *next_list, int *next_count)
 {
     const int N = p.N;
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    bool valid = i < nL;
-    int r = 0, c = 0;
-    if (valid) {
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    int i = (int)(t / 24);
+    int nr = 0, nc = 0;
+    bool ignites = false;
+    if (i < nL) {
+        int o = (int)(t % 24);
+        o += (o >= 12);  // the 25 cells of the 5x5 square minus the centre (index 12)
         uint32_t e = list[i];
-        r = e >> 16;
-        c = e & 0xffff;
-    }
-    // fixed trip count and no early return: every lane must reach warp_append
-#pragma unroll
-    for (int dy = -2; dy <= 2; dy++) {
-#pragma unroll
-        for (int dx = -2; dx <= 2; dx++) {
-            int nr = r + dy, nc = c + dx;
-            bool ignites = false;
-            if (valid && (dy != 0 || dx != 0) && nr >= 0 && nr < N && nc >= 0 && nc < N) {
-                int n = nr * N + nc;
-                if (state[n] == UNBURNT && fuel[n] > 0 && atomicExch(&stamp[n], tag) != tag)
-                    ignites = cell_heat(p, state, elev, nr, nc) >= p.I;
-            }
-            warp_append(next_list, next_count, ignites, pack_cell(nr, nc));
+        nr = (int)(e >> 16) + o / 5 - 2;
+        nc = (int)(e & 0xffff) + o % 5 - 2;
+        if (nr >= 0 && nr < N && nc >= 0 && nc < N) {
+            int n = nr * N + nc;
+            if (state[n] == UNBURNT && fuel[n] > 0 && atomicExch(&stamp[n], tag) != tag)
+                ignites = cell_heat(p, state, elev, nr, nc) >= p.I;
         }
     }
+    warp_append(next_list, next_count, ignites, pack_cell(nr, nc));
 }
 
 // Worklist fire step, part 2 of 2 (updates the grid in place). On entry
@@ -410,6 +489,8 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         cudaMemset(d_stamp, 0, cells * sizeof(unsigned));
     }
 
+    const HeatTable ht = make_heat_table(p);
+    cudaMemcpyToSymbol(c_heat, &ht, sizeof(ht));
     const dim3 tile(TILE_X, TILE_Y);
     const dim3 grid((N + TILE_X - 1) / TILE_X, (N + TILE_Y - 1) / TILE_Y);
     int sc = 0;   // d_state[sc] is the current grid (the worklist mode updates it in place)
@@ -451,8 +532,8 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         else use_worklist = (double)nL < WORKLIST_MAX_FRACTION * (double)cells;
 
         if (use_worklist) {
-            worklist_ignite<<<blocks_for(nL), BLOCK_SIZE>>>(p, nL, d_list[lc], d_state[sc], d_fuel, d_elev,
-                                                            d_stamp, (unsigned)step + 1, d_list[ln], d_count + ln);
+            worklist_ignite<<<blocks_for(24LL * nL), BLOCK_SIZE>>>(p, nL, d_list[lc], d_state[sc], d_fuel, d_elev,
+                                                                   d_stamp, (unsigned)step + 1, d_list[ln], d_count + ln);
             // the cells appended so far are the ignitions; keep their count
             cudaMemcpyAsync(d_count + 2, d_count + ln, sizeof(int), cudaMemcpyDeviceToDevice);
             worklist_apply<<<blocks_for(nL), BLOCK_SIZE>>>(N, nL, d_list[lc], d_count + 2, d_state[sc], d_fuel,
