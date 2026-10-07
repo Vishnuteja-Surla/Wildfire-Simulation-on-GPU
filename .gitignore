@@ -1,4 +1,26 @@
-*.pdf
-*.out
-context/
+# Whitelist: ignore everything, then re-include only what should be tracked.
+*
+# re-include directories so the rules below can match files inside them
+!*/
+!.gitignore
+
+# Source code and scripts
+!*.cu
+!*.h
+!*.cpp
+!*.py
+!*.sh
+!README.md
+
+# Test cases: inputs and expected outputs
+!/input/*.bin
+!/input/*.txt
+!/output/*.bin
+!/output/*.txt
+
+# Always ignored (these must stay last)
+/temp_output/
+/context/
 CLAUDE.md
+# submission copy of wildfire.cu (only for Moodle)
+/CS25M050.cu
