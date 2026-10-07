@@ -16,6 +16,17 @@
 #define TILE_X 32
 #define TILE_Y 8
 
+// How each fire step is computed. 0 = automatic (worklist while fewer than
+// WORKLIST_MAX_FRACTION * N^2 cells are burning, full grid otherwise).
+// 1 = worklist only, 2 = full grid only, 3 = alternate every step; 1-3 are
+// for testing, e.g. nvcc -DWF_FIRE_MODE=3 ...
+#ifndef WF_FIRE_MODE
+#define WF_FIRE_MODE 0
+#endif
+#ifndef WORKLIST_MAX_FRACTION
+#define WORKLIST_MAX_FRACTION 0.05 // placeholder until it is tuned
+#endif
+
 // ============================================================================
 // DEVICE HELPERS
 // ============================================================================
@@ -185,6 +196,81 @@ __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8
     warp_append(next_list, next_count, burns_next, pack_cell(r, c));
 }
 
+// Worklist fire step, part 1 of 2 (reads the grid only). One thread per
+// burning cell visits its 5x5 square. Each candidate cell is claimed by the
+// first thread to reach it in this step (stamp == tag), and that thread
+// computes the candidate's full heat and appends it to next_list if it
+// ignites. Ignited cells only become BURNING in part 2, so every heat
+// computation in this kernel sees the grid at the start of the step.
+__global__ void worklist_ignite(Params p, int nL, const uint32_t *list, const uint8_t *state,
+                                const uint8_t *fuel, const uint8_t *elev, unsigned *stamp, unsigned tag,
+                                uint32_t *next_list, int *next_count)
+{
+    const int N = p.N;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool valid = i < nL;
+    int r = 0, c = 0;
+    if (valid) {
+        uint32_t e = list[i];
+        r = e >> 16;
+        c = e & 0xffff;
+    }
+    // fixed trip count and no early return: every lane must reach warp_append
+#pragma unroll
+    for (int dy = -2; dy <= 2; dy++) {
+#pragma unroll
+        for (int dx = -2; dx <= 2; dx++) {
+            int nr = r + dy, nc = c + dx;
+            bool ignites = false;
+            if (valid && (dy != 0 || dx != 0) && nr >= 0 && nr < N && nc >= 0 && nc < N) {
+                int n = nr * N + nc;
+                if (state[n] == UNBURNT && fuel[n] > 0 && atomicExch(&stamp[n], tag) != tag)
+                    ignites = cell_heat(p, state, elev, nr, nc) >= p.I;
+            }
+            warp_append(next_list, next_count, ignites, pack_cell(nr, nc));
+        }
+    }
+}
+
+// Worklist fire step, part 2 of 2 (updates the grid in place). On entry
+// next_list[0, *n_ign) holds the cells ignited in part 1: they become
+// BURNING. Every cell of list (burning at the start of the step) loses 1
+// fuel and becomes WET (if put out), BURNT (fuel 0) or stays burning, in
+// which case it is appended to next_list after the ignited cells.
+__global__ void worklist_apply(int N, int nL, const uint32_t *list, const int *n_ign,
+                               uint8_t *state, uint8_t *fuel, uint8_t *wet,
+                               uint32_t *next_list, int *next_count)
+{
+    const int nI = *n_ign;
+    const int total = max(nL, nI);
+    // grid-stride loop with a block-uniform bound, so all lanes of a warp
+    // run the same iterations and reach warp_append together
+    for (int base = blockIdx.x * blockDim.x; base < total; base += gridDim.x * blockDim.x) {
+        int i = base + threadIdx.x;
+        bool survives = false;
+        uint32_t e = 0;
+        if (i < nL) {
+            e = list[i];
+            int idx = (int)(e >> 16) * N + (int)(e & 0xffff);
+            uint8_t f = fuel[idx] - 1;
+            fuel[idx] = f;
+            if (wet[idx]) {  // put out by a crew: wet wins over burnt
+                state[idx] = WET;
+                wet[idx] = 0;
+            } else if (f == 0) {
+                state[idx] = BURNT;
+            } else {
+                survives = true;
+            }
+        }
+        if (i < nI) {
+            uint32_t g = next_list[i];
+            state[(int)(g >> 16) * N + (int)(g & 0xffff)] = BURNING;
+        }
+        warp_append(next_list, next_count, survives, e);
+    }
+}
+
 // ============================================================================
 // SIMULATION DRIVER
 // ============================================================================
@@ -200,7 +286,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
 
     uint8_t *d_state[2], *d_fuel, *d_elev, *d_wet;
     uint32_t *d_list[2];
-    int *d_count;  // d_count[b] = length of d_list[b]
+    int *d_count;  // d_count[b] = length of d_list[b]; d_count[2] = ignitions in a worklist step
     int *d_stations = nullptr, *d_crews = nullptr;
 
     cudaMalloc(&d_state[0], cells);
@@ -210,7 +296,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
     cudaMalloc(&d_wet, cells);
     cudaMalloc(&d_list[0], cells * sizeof(uint32_t));
     cudaMalloc(&d_list[1], cells * sizeof(uint32_t));
-    cudaMalloc(&d_count, 2 * sizeof(int));
+    cudaMalloc(&d_count, 3 * sizeof(int));
 
     cudaMemcpy(d_fuel, fuel, cells, cudaMemcpyHostToDevice);
     cudaMemcpy(d_elev, elev, cells, cudaMemcpyHostToDevice);
@@ -235,24 +321,59 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         cudaMemcpy(d_crews, crews, (size_t)C * 3 * sizeof(int), cudaMemcpyHostToDevice);
     }
 
+    // ignition-candidate claims of the worklist mode; a claim is valid only
+    // in the step whose tag it holds, so the array is never cleared again
+    unsigned *d_stamp = nullptr;
+    if (WF_FIRE_MODE != 2) {
+        cudaMalloc(&d_stamp, cells * sizeof(unsigned));
+        cudaMemset(d_stamp, 0, cells * sizeof(unsigned));
+    }
+
     const dim3 tile(TILE_X, TILE_Y);
     const dim3 grid((N + TILE_X - 1) / TILE_X, (N + TILE_Y - 1) / TILE_Y);
-    int cur = 0;
+    int sc = 0;   // d_state[sc] is the current grid (the worklist mode updates it in place)
+    int lc = 0;   // d_list[lc] holds the nL cells burning in the current grid
+    int nL = F;
     for (int step = 0; step < p.T; step++) {
-        const int nxt = cur ^ 1;
-        // crews first: they read the grid before the fire kernel rewrites it
+        if (nL == 0) {
+            // nothing burns, so the grid can never change again: only crews move
+            if (C == 0) break;
+            crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[sc], d_wet,
+                                                     d_list[lc], d_count + lc, K, d_stations);
+            continue;
+        }
+        const int ln = lc ^ 1;
+        // crews first: they read the grid before the fire kernels change it
         if (C > 0)
-            crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[cur], d_wet,
-                                                     d_list[cur], d_count + cur, K, d_stations);
-        cudaMemsetAsync(d_count + nxt, 0, sizeof(int));
-        fire_step_full<<<grid, tile>>>(p, d_state[cur], d_state[nxt], d_fuel, d_elev, d_wet,
-                                       d_list[nxt], d_count + nxt);
-        cur = nxt;
+            crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[sc], d_wet,
+                                                     d_list[lc], d_count + lc, K, d_stations);
+        cudaMemsetAsync(d_count + ln, 0, sizeof(int));
+
+        bool use_worklist;
+        if (WF_FIRE_MODE == 1) use_worklist = true;
+        else if (WF_FIRE_MODE == 2) use_worklist = false;
+        else if (WF_FIRE_MODE == 3) use_worklist = (step % 2 == 0);
+        else use_worklist = (double)nL < WORKLIST_MAX_FRACTION * (double)cells;
+
+        if (use_worklist) {
+            worklist_ignite<<<blocks_for(nL), BLOCK_SIZE>>>(p, nL, d_list[lc], d_state[sc], d_fuel, d_elev,
+                                                            d_stamp, (unsigned)step + 1, d_list[ln], d_count + ln);
+            // the cells appended so far are the ignitions; keep their count
+            cudaMemcpyAsync(d_count + 2, d_count + ln, sizeof(int), cudaMemcpyDeviceToDevice);
+            worklist_apply<<<blocks_for(nL), BLOCK_SIZE>>>(N, nL, d_list[lc], d_count + 2, d_state[sc], d_fuel,
+                                                           d_wet, d_list[ln], d_count + ln);
+        } else {
+            fire_step_full<<<grid, tile>>>(p, d_state[sc], d_state[sc ^ 1], d_fuel, d_elev, d_wet,
+                                           d_list[ln], d_count + ln);
+            sc ^= 1;
+        }
+        lc = ln;
+        cudaMemcpy(&nL, d_count + lc, sizeof(int), cudaMemcpyDeviceToHost);
     }
 
     if (K > 0)
-        mark_stations<<<blocks_for(K), BLOCK_SIZE>>>(N, K, d_stations, d_state[cur], UNBURNT);
-    cudaMemcpy(state, d_state[cur], cells, cudaMemcpyDeviceToHost);
+        mark_stations<<<blocks_for(K), BLOCK_SIZE>>>(N, K, d_stations, d_state[sc], UNBURNT);
+    cudaMemcpy(state, d_state[sc], cells, cudaMemcpyDeviceToHost);
     cudaMemcpy(fuel, d_fuel, cells, cudaMemcpyDeviceToHost);
     if (C > 0) cudaMemcpy(crews, d_crews, (size_t)C * 3 * sizeof(int), cudaMemcpyDeviceToHost);
 
@@ -264,6 +385,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
     cudaFree(d_list[0]);
     cudaFree(d_list[1]);
     cudaFree(d_count);
+    cudaFree(d_stamp);
     cudaFree(d_stations);
     cudaFree(d_crews);
 }
