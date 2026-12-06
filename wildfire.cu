@@ -7,51 +7,35 @@
 
 #define BLOCK_SIZE 256 // you can change it.
 
-// Fire stations are marked with this extra state on the device. It is never
-// equal to UNBURNT, so stations can never ignite, and it is mapped back to
-// UNBURNT before the state grid is copied out.
+// device-only state for fire stations; cleared to UNBURNT before copy-out
 #define STATION 4
 
-// 2D block shape of the full-grid kernel: one warp covers 32 columns of a row
 #define TILE_X 32
 #define TILE_Y 8
 
-// How each fire step is computed. 0 = automatic (worklist while fewer than
-// WORKLIST_MAX_FRACTION * N^2 cells are burning, full grid otherwise).
-// 1 = worklist only, 2 = full grid only, 3 = alternate every step; 1-3 are
-// for testing, e.g. nvcc -DWF_FIRE_MODE=3 ...
+// fire step: 0 = auto, 1 = worklist only, 2 = full grid only, 3 = alternate (testing)
 #ifndef WF_FIRE_MODE
 #define WF_FIRE_MODE 0
 #endif
 #ifndef WORKLIST_MAX_FRACTION
-// Measured (tools/bench, N = 2048 and 4096): a worklist step costs as much
-// as a full-grid step at ~3% of cells burning when the burning cells are
-// scattered and ~5-6% when they form one solid fire, the same fraction for
-// both N. 4% keeps the loss on either side within ~1.3x.
-#define WORKLIST_MAX_FRACTION 0.04
+#define WORKLIST_MAX_FRACTION 0.04 // auto: worklist below this fraction of N^2 burning (measured)
 #endif
 
-// How crews choose their burning target. 0 = automatic (one thread per crew
-// scanning the burning list while fewer than CREW_SPLIT_MIN_BURNING cells
-// burn, the split search otherwise). 1 = thread per crew only, 2 = split
-// search only; 1-2 are for testing.
+// crew search: 0 = auto, 1 = thread per crew only, 2 = split search only (testing)
 #ifndef WF_CREW_MODE
 #define WF_CREW_MODE 0
 #endif
 #ifndef CREW_SPLIT_MIN_BURNING
-// Measured (tools/bench, N = 4096): the split search overtakes one thread
-// per crew at 1000-2000 burning cells for every C from 1 to 1024.
-#define CREW_SPLIT_MIN_BURNING 2048
+#define CREW_SPLIT_MIN_BURNING 2048 // auto: split search from this many burning cells (measured)
 #endif
-// burning-list entries scanned by each thread of the split search
-#define SPLIT_ITEMS 4
+#define SPLIT_ITEMS 4 // list entries per thread in the split search
 #define NO_TARGET (~0ull)
 
 // ============================================================================
 // DEVICE HELPERS
 // ============================================================================
 
-// Burning-list entries and crew targets are stored as (row << 16) | col.
+// list entries and crew targets: (row << 16) | col
 __host__ __device__ __forceinline__ uint32_t pack_cell(int r, int c)
 {
     return ((uint32_t)r << 16) | (uint32_t)c;
@@ -63,7 +47,6 @@ __device__ __forceinline__ int steps_to(int r1, int c1, int r2, int c2, int R)
     return (d + R - 1) / R;
 }
 
-// one walking step from cur towards goal: at most R along the axis
 __device__ __forceinline__ int walk(int cur, int goal, int R)
 {
     return cur + min(R, max(-R, goal - cur));
@@ -76,8 +59,7 @@ __device__ __forceinline__ int lane_id()
     return lane;
 }
 
-// Appends val to list for every lane with pred set, using one atomicAdd per
-// warp to reserve the slots. All 32 lanes of the warp must call it.
+// one atomicAdd per warp; all 32 lanes must call it
 __device__ __forceinline__ void warp_append(uint32_t *list, int *count, bool pred, uint32_t val)
 {
     unsigned mask = __ballot_sync(0xffffffffu, pred);
@@ -90,20 +72,17 @@ __device__ __forceinline__ void warp_append(uint32_t *list, int *count, bool pre
     if (pred) list[base + __popc(mask & ((1u << lane) - 1))] = val;
 }
 
-// The heat one burning source gives (Algorithm 1, lines 6-17) depends only on
-// its wind class (by its offset from the target) and its slope class (by
-// the elevation difference), so the nine possible values of floor(a / b)
-// are computed once on the host and looked up, with no division per source.
-#define WIND_DOWN 0  // the target is straight downwind of the source: a *= W
+// floor(a / b) of Algorithm 1 has only 9 values (wind class x slope class),
+// so they are precomputed instead of dividing per source.
+#define WIND_DOWN 0
 #define WIND_NONE 1
-#define WIND_UP 2    // straight upwind: b *= W
+#define WIND_UP 2
 struct HeatTable {
-    int heat[3][3];          // [wind class][slope class] -> floor(a / b)
-    signed char wind[5][5];  // [dy + 2][dx + 2] of the source relative to the target -> wind class
+    int heat[3][3];          // [wind][slope]; slope 0 = uphill, 2 = downhill
+    signed char wind[5][5];  // wind class of a source at [dy + 2][dx + 2]
     int D;
 };
-// in constant memory: a kernel parameter indexed with run-time indices would
-// be copied to every thread's local memory (72-byte stack frame, 4-12x slower)
+// constant memory: as a kernel parameter it spills to local memory
 __constant__ HeatTable c_heat;
 
 static HeatTable make_heat_table(const Params &p)
@@ -111,14 +90,13 @@ static HeatTable make_heat_table(const Params &p)
     HeatTable t;
     for (int w = 0; w < 3; w++)
         for (int sl = 0; sl < 3; sl++) {
-            // slope class 0: the target is higher by more than D (a *= S), 2: lower (b *= S)
             int a = p.H * (w == WIND_DOWN ? p.W : 1) * (sl == 0 ? p.S : 1);
             int b = (w == WIND_UP ? p.W : 1) * (sl == 2 ? p.S : 1);
             t.heat[w][sl] = a / b;
         }
     for (int dy = -2; dy <= 2; dy++)
         for (int dx = -2; dx <= 2; dx++) {
-            int orr = -dy, oc = -dx;  // offset from the source to the target
+            int orr = -dy, oc = -dx;
             int w = WIND_NONE;
             if ((orr == p.dr && oc == p.dc) || (orr == 2 * p.dr && oc == 2 * p.dc))
                 w = WIND_DOWN;
@@ -130,18 +108,13 @@ static HeatTable make_heat_table(const Params &p)
     return t;
 }
 
-// heat from one burning source at offset (dy, dx) from the target;
-// delta = elevation(target) - elevation(source). The offset (and so the
-// wind class) is the same across a warp in the callers' loops, and the
-// slope class is chosen by comparisons, so the constant reads stay uniform.
+// delta = elev(target) - elev(source)
 __device__ __forceinline__ int source_heat(int dy, int dx, int delta)
 {
     const int *h = c_heat.heat[c_heat.wind[dy + 2][dx + 2]];
     return delta > c_heat.D ? h[0] : (delta < -c_heat.D ? h[2] : h[1]);
 }
 
-// Total heat received by cell (r, c) from the burning cells of state
-// (Algorithm 1).
 __device__ int cell_heat(const Params &p, const uint8_t *state, const uint8_t *elev, int r, int c)
 {
     const int N = p.N;
@@ -149,7 +122,7 @@ __device__ int cell_heat(const Params &p, const uint8_t *state, const uint8_t *e
     int heat = 0;
     for (int rs = max(r - 2, 0); rs <= min(r + 2, N - 1); rs++)
         for (int cs = max(c - 2, 0); cs <= min(c + 2, N - 1); cs++)
-            if (state[rs * N + cs] == BURNING)  // also skips (r, c) itself
+            if (state[rs * N + cs] == BURNING)
                 heat += source_heat(rs - r, cs - c, et - (int)elev[rs * N + cs]);
     return heat;
 }
@@ -158,7 +131,6 @@ __device__ int cell_heat(const Params &p, const uint8_t *state, const uint8_t *e
 // CUDA KERNELS
 // ============================================================================
 
-// Sets the initial fires and builds the first burning list.
 __global__ void init_fires(int N, int F, const int *fires, uint8_t *state, uint32_t *list)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -168,7 +140,6 @@ __global__ void init_fires(int N, int F, const int *fires, uint8_t *state, uint3
     list[i] = pack_cell(r, c);
 }
 
-// Sets (to = STATION) or clears (to = UNBURNT) the station marks.
 __global__ void mark_stations(int N, int K, const int *stations, uint8_t *state, uint8_t to)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -176,9 +147,7 @@ __global__ void mark_stations(int N, int K, const int *stations, uint8_t *state,
     state[stations[2 * i] * N + stations[2 * i + 1]] = to;
 }
 
-// Crew targets are compared as (steps << 32) | (row << 16) | col: the
-// smallest key is the closest target, with ties broken by the lowest row and
-// then the lowest column.
+// smallest key = fewest steps, then lowest row, then lowest column
 __device__ __forceinline__ unsigned long long target_key(int r, int c, uint32_t cell, int R)
 {
     return ((unsigned long long)steps_to(r, c, cell >> 16, cell & 0xffff, R) << 32) | cell;
@@ -194,9 +163,7 @@ __device__ unsigned long long closest_station(int r, int c, int K, const int *st
     return best;
 }
 
-// The rest of a crew's step once its target is known (Algorithm 2, lines
-// 6-12): walk towards the target, then put out a fire or refill. Put-out
-// cells are recorded in wet and turned WET by the fire kernels.
+// Algorithm 2, lines 6-12; put-outs are applied by the fire kernels via wet
 __device__ void crew_act(const Params &p, int *crew, unsigned long long target,
                          const uint8_t *state, uint8_t *wet)
 {
@@ -208,7 +175,7 @@ __device__ void crew_act(const Params &p, int *crew, unsigned long long target,
     int i = r * p.N + c;
     uint8_t s = state[i];
     if (s == BURNING && w > 0) {
-        wet[i] = 1;  // several crews may write here; each still pays
+        wet[i] = 1;
         w--;
     }
     if (s == STATION) w = p.X;
@@ -217,8 +184,6 @@ __device__ void crew_act(const Params &p, int *crew, unsigned long long target,
     crew[2] = w;
 }
 
-// One step of every crew (Algorithm 2), one thread per crew scanning the
-// whole burning list. Reads only the grid at the start of the step.
 __global__ void crew_step(Params p, int C, int *crews, const uint8_t *state, uint8_t *wet,
                           const uint32_t *list, const int *count, int K, const int *stations)
 {
@@ -238,27 +203,24 @@ __global__ void crew_step(Params p, int C, int *crews, const uint8_t *state, uin
     crew_act(p, crews + 3 * k, best, state, wet);
 }
 
-// Split search for the closest burning cell: block (x, y) scans chunk x of
-// the burning list for crew y and folds its minimum key into best[y]. Crews
-// without water target a station instead and are left to crew_finish.
+// block (x, y): closest burning cell in chunk x of the list for crew y
 __global__ void crew_search_split(int R, int nL, const uint32_t *list, const int *crews,
                                   unsigned long long *best)
 {
     const int k = blockIdx.y;
-    if (crews[3 * k + 2] == 0) return;  // uniform across the block
+    if (crews[3 * k + 2] == 0) return;  // heads to a station instead
     const int r = crews[3 * k], c = crews[3 * k + 1];
 
     unsigned long long mine = NO_TARGET;
     const int chunk = blockIdx.x * blockDim.x * SPLIT_ITEMS;
 #pragma unroll
     for (int j = 0; j < SPLIT_ITEMS; j++) {
-        int i = chunk + j * blockDim.x + threadIdx.x;  // coalesced
+        int i = chunk + j * blockDim.x + threadIdx.x;
         if (i < nL) {
             unsigned long long key = target_key(r, c, list[i], R);
             if (key < mine) mine = key;
         }
     }
-    // warp minimum, then the block minimum through shared memory
     for (int off = 16; off > 0; off >>= 1)
         mine = min(mine, __shfl_down_sync(0xffffffffu, mine, off));
     __shared__ unsigned long long warp_min[BLOCK_SIZE / 32];
@@ -273,7 +235,6 @@ __global__ void crew_search_split(int R, int nL, const uint32_t *list, const int
     }
 }
 
-// Completes the crews' step after crew_search_split.
 __global__ void crew_finish(Params p, int C, int *crews, const unsigned long long *best,
                             const uint8_t *state, uint8_t *wet, int K, const int *stations)
 {
@@ -285,13 +246,7 @@ __global__ void crew_finish(Params p, int C, int *crews, const unsigned long lon
     crew_act(p, crews + 3 * k, target, state, wet);
 }
 
-// One fire step over the whole grid: reads cur (the grid at the start of the
-// step), writes nxt, updates the fuel of burning cells in place, and appends
-// every cell burning at the end of the step to next_list. Each 32x8 block
-// first loads its tile of cur plus a 2-cell halo into shared memory. A block
-// with no burning cell in the tile or halo only copies its states (no cell
-// there can change); one that also has unburnt cells of its own loads the
-// elevation tile too, so their heat is computed from shared memory.
+// Full-grid step, cur -> nxt. Tiles with no fire within 2 cells just copy.
 __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8_t *fuel,
                                 const uint8_t *elev, uint8_t *wet, uint32_t *next_list, int *next_count)
 {
@@ -304,15 +259,15 @@ __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8
     for (int k = tid; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
         int ty = k / (TILE_X + 4), tx = k % (TILE_X + 4);
         int gr = r0 + ty - 2, gc = c0 + tx - 2;
-        uint8_t s = (gr >= 0 && gr < N && gc >= 0 && gc < N) ? cur[gr * N + gc] : UNBURNT;  // off-grid never burns
+        uint8_t s = (gr >= 0 && gr < N && gc >= 0 && gc < N) ? cur[gr * N + gc] : UNBURNT;
         tile[ty][tx] = s;
         any_burning |= (s == BURNING);
         any_unburnt |= (s == UNBURNT && ty >= 2 && ty < TILE_Y + 2 && tx >= 2 && tx < TILE_X + 2 &&
-                        gr < N && gc < N);  // an unburnt cell of this block's own (not halo)
+                        gr < N && gc < N);  // own cells only, not the halo
     }
     any_burning = __syncthreads_or(any_burning);
     any_unburnt = __syncthreads_or(any_unburnt);
-    if (any_burning && any_unburnt) {  // uniform across the block
+    if (any_burning && any_unburnt) {
         for (int k = tid; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
             int ty = k / (TILE_X + 4), tx = k % (TILE_X + 4);
             int gr = r0 + ty - 2, gc = c0 + tx - 2;
@@ -330,7 +285,7 @@ __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8
             if (s == BURNING) {
                 uint8_t f = fuel[i] - 1;
                 fuel[i] = f;
-                if (wet[i]) {  // put out by a crew: wet wins over burnt
+                if (wet[i]) {  // wet wins over burnt
                     ns = WET;
                     wet[i] = 0;
                 } else if (f == 0) {
@@ -339,7 +294,6 @@ __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8
                     burns_next = true;
                 }
             } else if (s == UNBURNT && fuel[i] > 0) {
-                // Algorithm 1 over the shared tile
                 const int et = etile[threadIdx.y + 2][threadIdx.x + 2];
                 int heat = 0;
                 for (int dy = -2; dy <= 2; dy++)
@@ -357,18 +311,11 @@ __global__ void fire_step_full(Params p, const uint8_t *cur, uint8_t *nxt, uint8
     warp_append(next_list, next_count, burns_next, pack_cell(r, c));
 }
 
-// Worklist fire step, part 1 of 2 (reads the grid only). One thread per
-// (burning cell, neighbour) pair: 24 threads per burning cell keep enough
-// claims and heat computations in flight to hide their latency, which one
-// thread looping over all 24 neighbours cannot (up to 10x slower on
-// scattered fires). Each candidate cell is claimed by the first thread to
-// reach it in this step (stamp == tag); that thread computes the candidate's
-// full heat and appends it to next_list if it ignites. Ignited cells only
-// become BURNING in part 2, so every heat computation sees the grid at the
-// start of the step.
+// Worklist step 1/2, read-only: one thread per (burning cell, neighbour).
+// The stamp makes sure each candidate's heat is computed once per step.
 __global__ void worklist_ignite(Params p, int nL, const uint32_t *list, const uint8_t *state,
-                                      const uint8_t *fuel, const uint8_t *elev, unsigned *stamp, unsigned tag,
-                                      uint32_t *next_list, int *next_count)
+                                const uint8_t *fuel, const uint8_t *elev, unsigned *stamp, unsigned tag,
+                                uint32_t *next_list, int *next_count)
 {
     const int N = p.N;
     long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -377,7 +324,7 @@ __global__ void worklist_ignite(Params p, int nL, const uint32_t *list, const ui
     bool ignites = false;
     if (i < nL) {
         int o = (int)(t % 24);
-        o += (o >= 12);  // the 25 cells of the 5x5 square minus the centre (index 12)
+        o += (o >= 12);  // skip the centre
         uint32_t e = list[i];
         nr = (int)(e >> 16) + o / 5 - 2;
         nc = (int)(e & 0xffff) + o % 5 - 2;
@@ -390,19 +337,15 @@ __global__ void worklist_ignite(Params p, int nL, const uint32_t *list, const ui
     warp_append(next_list, next_count, ignites, pack_cell(nr, nc));
 }
 
-// Worklist fire step, part 2 of 2 (updates the grid in place). On entry
-// next_list[0, *n_ign) holds the cells ignited in part 1: they become
-// BURNING. Every cell of list (burning at the start of the step) loses 1
-// fuel and becomes WET (if put out), BURNT (fuel 0) or stays burning, in
-// which case it is appended to next_list after the ignited cells.
+// Worklist step 2/2, in place: next_list[0, *n_ign) holds the ignitions;
+// surviving burning cells are appended after them.
 __global__ void worklist_apply(int N, int nL, const uint32_t *list, const int *n_ign,
                                uint8_t *state, uint8_t *fuel, uint8_t *wet,
                                uint32_t *next_list, int *next_count)
 {
     const int nI = *n_ign;
     const int total = max(nL, nI);
-    // grid-stride loop with a block-uniform bound, so all lanes of a warp
-    // run the same iterations and reach warp_append together
+    // block-uniform bound so every lane reaches warp_append
     for (int base = blockIdx.x * blockDim.x; base < total; base += gridDim.x * blockDim.x) {
         int i = base + threadIdx.x;
         bool survives = false;
@@ -412,7 +355,7 @@ __global__ void worklist_apply(int N, int nL, const uint32_t *list, const int *n
             int idx = (int)(e >> 16) * N + (int)(e & 0xffff);
             uint8_t f = fuel[idx] - 1;
             fuel[idx] = f;
-            if (wet[idx]) {  // put out by a crew: wet wins over burnt
+            if (wet[idx]) {  // wet wins over burnt
                 state[idx] = WET;
                 wet[idx] = 0;
             } else if (f == 0) {
@@ -444,7 +387,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
 
     uint8_t *d_state[2], *d_fuel, *d_elev, *d_wet;
     uint32_t *d_list[2];
-    int *d_count;  // d_count[b] = length of d_list[b]; d_count[2] = ignitions in a worklist step
+    int *d_count;  // lengths of d_list[0], d_list[1]; [2] = ignition count
     int *d_stations = nullptr, *d_crews = nullptr;
 
     cudaMalloc(&d_state[0], cells);
@@ -474,15 +417,14 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         cudaMemcpy(d_stations, stations, (size_t)K * 2 * sizeof(int), cudaMemcpyHostToDevice);
         mark_stations<<<blocks_for(K), BLOCK_SIZE>>>(N, K, d_stations, d_state[0], STATION);
     }
-    unsigned long long *d_best = nullptr;  // per-crew target key of the split search
+    unsigned long long *d_best = nullptr;
     if (C > 0) {
         cudaMalloc(&d_crews, (size_t)C * 3 * sizeof(int));
         cudaMemcpy(d_crews, crews, (size_t)C * 3 * sizeof(int), cudaMemcpyHostToDevice);
         cudaMalloc(&d_best, (size_t)C * sizeof(unsigned long long));
     }
 
-    // ignition-candidate claims of the worklist mode; a claim is valid only
-    // in the step whose tag it holds, so the array is never cleared again
+    // tagged with step + 1, so it never needs clearing
     unsigned *d_stamp = nullptr;
     if (WF_FIRE_MODE != 2) {
         cudaMalloc(&d_stamp, cells * sizeof(unsigned));
@@ -493,19 +435,19 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
     cudaMemcpyToSymbol(c_heat, &ht, sizeof(ht));
     const dim3 tile(TILE_X, TILE_Y);
     const dim3 grid((N + TILE_X - 1) / TILE_X, (N + TILE_Y - 1) / TILE_Y);
-    int sc = 0;   // d_state[sc] is the current grid (the worklist mode updates it in place)
-    int lc = 0;   // d_list[lc] holds the nL cells burning in the current grid
+    int sc = 0;  // current state buffer
+    int lc = 0;  // current burning list (nL entries)
     int nL = F;
     for (int step = 0; step < p.T; step++) {
         if (nL == 0) {
-            // nothing burns, so the grid can never change again: only crews move
+            // nothing burns, so only crews can still change
             if (C == 0) break;
             crew_step<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_state[sc], d_wet,
                                                      d_list[lc], d_count + lc, K, d_stations);
             continue;
         }
         const int ln = lc ^ 1;
-        // crews first: they read the grid before the fire kernels change it
+        // crews must read the grid before the fire step changes it
         if (C > 0) {
             bool split;
             if (WF_CREW_MODE == 1) split = false;
@@ -513,7 +455,7 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
             else split = nL >= CREW_SPLIT_MIN_BURNING;
 
             if (split) {
-                cudaMemsetAsync(d_best, 0xff, (size_t)C * sizeof(unsigned long long));  // NO_TARGET
+                cudaMemsetAsync(d_best, 0xff, (size_t)C * sizeof(unsigned long long));
                 const dim3 search_grid((nL + BLOCK_SIZE * SPLIT_ITEMS - 1) / (BLOCK_SIZE * SPLIT_ITEMS), C);
                 crew_search_split<<<search_grid, BLOCK_SIZE>>>(p.R, nL, d_list[lc], d_crews, d_best);
                 crew_finish<<<blocks_for(C), BLOCK_SIZE>>>(p, C, d_crews, d_best, d_state[sc], d_wet,
@@ -534,7 +476,6 @@ void run_simulation(Params p, uint8_t *state, uint8_t *fuel, const uint8_t *elev
         if (use_worklist) {
             worklist_ignite<<<blocks_for(24LL * nL), BLOCK_SIZE>>>(p, nL, d_list[lc], d_state[sc], d_fuel, d_elev,
                                                                    d_stamp, (unsigned)step + 1, d_list[ln], d_count + ln);
-            // the cells appended so far are the ignitions; keep their count
             cudaMemcpyAsync(d_count + 2, d_count + ln, sizeof(int), cudaMemcpyDeviceToDevice);
             worklist_apply<<<blocks_for(nL), BLOCK_SIZE>>>(N, nL, d_list[lc], d_count + 2, d_state[sc], d_fuel,
                                                            d_wet, d_list[ln], d_count + ln);
